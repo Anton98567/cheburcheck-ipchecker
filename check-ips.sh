@@ -29,6 +29,7 @@ PROBE_JOBS=1          # параллельность ЗОНДОВ: 1 = посл�
                       # >1 = быстрее на больших списках, но возможны nodata → вердикт по спискам
 CSV=1                 # писать results.csv
 QUIET=0
+API_TOKEN="${CHEBUR_API_TOKEN:-${CHEBUR_TOKEN:-}}"   # токен зондов (Bearer); см. --token / ~/.cheburcheck.token
 
 # ---------- цвета (отключаются, если stdout не терминал) ----------
 if [[ -t 1 ]]; then
@@ -60,6 +61,10 @@ usage() {
                                     последовательно/надёжно; напр. 3-5 заметно быстрее)
                 --probe-max-wait SEC максимум ждать вердикты зондов, пока не ответят все
                                     (0 = без лимита, перепроверять до итога; по умолчанию: $PROBE_MAX_WAIT)
+                --token TOK      API-токен cheburcheck.ru для зондов (Authorization: Bearer).
+                                    Также берётся из env CHEBUR_API_TOKEN / CHEBUR_TOKEN
+                                    или из файла ~/.cheburcheck.token. Без токена зонды
+                                    возвращают 403 с 27.11.2026.
   -q         тихий режим (только итог)
   -h         эта справка
 
@@ -84,6 +89,8 @@ while (( $# > 0 )); do
     --probe-jobs=*)  PROBE_JOBS="${a#*=}" ;;
     --probe-max-wait) PROBE_MAX_WAIT="$1"; shift ;;
     --probe-max-wait=*) PROBE_MAX_WAIT="${a#*=}" ;;
+    --token)         API_TOKEN="$1"; shift ;;
+    --token=*)       API_TOKEN="${a#*=}" ;;
     --no-probe)      PROBE=0 ;;
     --no-probe=*)    PROBE=0 ;;
     *) ARGS+=("$a") ;;
@@ -117,6 +124,20 @@ fi
 [[ "$VERIFY" -lt 1 ]] && VERIFY=1
 [[ "$PROBE_JOBS" -lt 1 ]] && PROBE_JOBS=1
 [[ "$PROBE_JOBS" -gt 20 ]] && PROBE_JOBS=20
+# токен зондов: --token / env / файл (первая непустая строка)
+if [[ -z "${API_TOKEN:-}" && -r "$HOME/.cheburcheck.token" ]]; then
+  API_TOKEN=$(grep -vE '^\s*(#|$)' "$HOME/.cheburcheck.token" | head -1 | tr -d '\r\n' || true)
+fi
+if [[ $PROBE -eq 1 && -z "${API_TOKEN:-}" ]]; then
+  # с 27.11.2026 GET /probe/<id> без токена отдаёт 403. Раньше скрипт висел
+  # до 12 минут на каждом адресе и ничего не печатал — падаем сразу с понятной
+  # подсказкой, вместо «кажется, пропускает IP».
+  echo "ОШИБКА: нет API-токена cheburcheck — зонды вернут 403 (вердиктов не будет)." >&2
+  echo "Токен выдаётся по заявке: https://forms.gle/LSPcAV5n3CrdQLMP6" >&2
+  echo "Укажите: --token TOK | CHEBUR_API_TOKEN=TOK | ~/.cheburcheck.token (токен одной строкой, chmod 600)." >&2
+  echo "Если нужны только списки без зондов: --no-probe" >&2
+  exit 2
+fi
 
 # ---------- зависимости ----------
 command -v curl >/dev/null || { echo "нужен curl" >&2; exit 1; }
@@ -320,11 +341,23 @@ run_probe() {
   [[ -z "$id" ]] && { echo ""; return 0; }
   tmp=$(mktemp "${RESULTS_DIR}/probe.XXXXXX")
   while [[ $tries -lt $max_tries ]]; do
+    # с 27.11.2026 зонды требуют API-токен (Authorization: Bearer), иначе 403
+    local -a auth=()
+    [[ -n "${API_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer $API_TOKEN")
     curl -sSN --max-time "$PROBE_TIMEOUT" \
          -H 'Accept: text/event-stream' \
          -H 'User-Agent: check-ips.sh/2.0 probe' \
+         "${auth[@]}" \
          -- "$PROBE_API/$id" > "$tmp" 2>/dev/null
     # ЯВНАЯ ошибка сервиса (429/404/event:error) — реконнекты не помогут
+    # 401/403 = токен отсутствует/недействителен: фатальная ошибка,
+    # дальше переподключения бесполезны и скрипт должен НЕ висить
+    if grep -qE '"code"[[:space:]]*:[[:space:]]*(401|403)|Unauthorized|API-токен' "$tmp" 2>/dev/null; then
+      printf '1\n' > "$RESULTS_DIR/auth_failed" 2>/dev/null || true
+      echo ""
+      rm -f "$tmp"
+      return 0
+    fi
     if grep -qE '"code"[[:space:]]*:[[:space:]]*[45][0-9]{2}|event:error' "$tmp" 2>/dev/null; then
       echo ""
       rm -f "$tmp"
@@ -575,7 +608,7 @@ worker() {
   sleep "$DELAY"
 }
 export -f worker check_one parse_json poll_target blocked_of id_of run_probe probe_verdict apply_probe apply_probe_line 2>/dev/null || true
-export API_BASE PROBE_API RETRIES TIMEOUT DELAY VERIFY PROBE PROBE_TIMEOUT PROBE_MAX_WAIT QUIET HAVE_JQ HAVE_PY
+export API_BASE PROBE_API RETRIES TIMEOUT DELAY VERIFY PROBE PROBE_TIMEOUT PROBE_MAX_WAIT QUIET HAVE_JQ HAVE_PY API_TOKEN
 export C_RED C_GRN C_YEL C_RST
 export RESULTS_DIR
 
@@ -652,6 +685,10 @@ if [[ $PROBE -eq 1 ]]; then
       fi
       bow=$(printf '%s\n' "$line" | cut -f1-8)
       row=$(apply_probe "$bow" "$(printf '%s\n' "$line" | cut -f9)")
+      if [[ -f "$RESULTS_DIR/auth_failed" ]]; then
+        echo "ОШИБКА: cheburcheck отклонил API-токен (401/403) — зонды недоступны. Проверьте токен." >&2
+        exit 2
+      fi
       if [[ "$(printf '%s' "$row" | cut -f2)" == "UNKNOWN" ]]; then
         printf '%s\n' "$t" >> "$RESULTS_DIR/unresolved.txt"
         printf '%s\n' "$bow" >> "$RESULTS_DIR/unresolved_base.txt"
@@ -679,6 +716,10 @@ if [[ $PROBE -eq 1 ]]; then
         bow=$(awk -F'\t' -v t="$t" '$1 == t { print; exit }' "$RESULTS_DIR/unresolved_base.txt")
         [[ -z "$bow" ]] && bow="$t"
         row2=$(apply_probe "$bow" "$(id_of "$(poll_target "$t" || true)" || true)")
+        if [[ -f "$RESULTS_DIR/auth_failed" ]]; then
+          echo "ОШИБКА: cheburcheck отклонил API-токен (401/403) — зонды недоступны. Проверьте токен." >&2
+          exit 2
+        fi
         if [[ "$(printf '%s' "$row2" | cut -f2)" == "UNKNOWN" ]]; then
           printf '%s\n' "$t" >> "$RESULTS_DIR/unresolved2.txt"
           printf '%s\n' "$bow" >> "$RESULTS_DIR/unresolved_base2.txt"
@@ -722,6 +763,7 @@ if [[ $PROBE -eq 1 ]]; then
       ( tr '\n' '\0' < "$RESULTS_DIR/phase2.in" \
           | xargs -0 -P "$PROBE_JOBS" -n1 bash -c 'apply_probe_line "$1" | flock "$RESULTS_DIR/phase2.lock" cat >> "$RESULTS_DIR/phase2.raw"' _ \
             ) &
+      xp2=$!
       if [[ $QUIET -eq 0 ]]; then
         step=2; [[ -t 1 ]] || step=5
         while kill -0 "$xp2" 2>/dev/null; do
@@ -732,7 +774,11 @@ if [[ $PROBE -eq 1 ]]; then
           sleep "$step"
         done
       fi
-      wait "$xp2"
+      wait "$xp2" || true
+      if [[ -f "$RESULTS_DIR/auth_failed" ]]; then
+        echo "ОШИБКА: cheburcheck отклонил API-токен (401/403) — зонды недоступны. Проверьте токен." >&2
+        exit 2
+      fi
     fi
     # вывод в исходном порядке
     i=0
